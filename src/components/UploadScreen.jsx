@@ -24,6 +24,8 @@ function extractPrezzoFromText(raw) {
     /Prezzo\s+Energia\s*(?:Fisso\s*)?(?:\([^)]*\))?\s*=\s*([\d]+[,.][\d]+)\s*€\s*\/\s*(?:kWh|Smc)/i,
     // Ignora la formula "+ CDISPD" e prende il valore reale della tariffa
     /Corrispettivo\s+per\s+il\s+consumo(?!\s*\+)(?:[\s\S]{0,80}?)(0[,.][\d]{4,6})/i,
+    // Formato ARERA standard ("Scontrino dell'energia", tutti i fornitori): "di cui spesa per la vendita di energia elettrica [18,34 €] 0,102458 €/kWh"
+    /spesa\s+per\s+la\s+vendita\s+di\s+(?:energia\s+elettrica|gas(?:\s+naturale)?)\s*\**\s*(?:[\d.]+,\d{2}\s*€\s*)?(\d[,.]\d{3,6})\s*€\s*\/\s*(?:kWh|Smc)/i,
     /=\s*(0[,.][\d]{4,6})\s*€\s*\/\s*kWh/,
     /=\s*(0[,.][\d]{4,6})\s*€\s*\/\s*Smc/,
   ];
@@ -37,6 +39,83 @@ function extractPrezzoFromText(raw) {
   return null;
 }
 
+// Storico consumi disegnato come grafico/tabella (es. Eni Plenitude): nel testo i numeri sono in ordine
+// sparso e senza i mesi. Si ricostruisce dalle coordinate: righe = fasce (F1/F2/F3), colonne = mesi,
+// l'ultima colonna è il mese di fine periodo. Restituisce le somme per colonna (null = "N.D.") o null.
+function extractStoricoGrafico(pages) {
+  const isVal = (s) => /^N\.?D\.?$/i.test(s) || /^\d{1,5}(?:[.,]\d+)?$/.test(s);
+  for (const items of pages) {
+    const i0 = items.findIndex(it => /storico\s+(dei\s+)?consumi/i.test(it.s));
+    if (i0 < 0) continue;
+    const top = items[i0].y;
+    // valori sotto il titolo, entro ~220pt, fino alla prima riga di testo "lunga" che chiude il blocco
+    const vals = items.filter(it => it.y < top && it.y > top - 220 && isVal(it.s));
+    const rows = [];
+    for (const it of vals) {
+      let r = rows.find(r => Math.abs(r.y - it.y) <= 3);
+      if (!r) rows.push(r = { y: it.y, cells: [] });
+      r.cells.push(it);
+    }
+    const dataRows = rows.filter(r => r.cells.length >= 6);
+    if (!dataRows.length) continue;
+    const xs = [];
+    for (const r of dataRows) for (const c of r.cells) if (!xs.some(x => Math.abs(x - c.x) <= 6)) xs.push(c.x);
+    xs.sort((a, b) => a - b);
+    const cols = xs.map(x => {
+      let tot = null;
+      for (const r of dataRows) {
+        const c = r.cells.find(c => Math.abs(c.x - x) <= 6);
+        if (c && !/N\.?D/i.test(c.s)) tot = (tot ?? 0) + parseFloat(c.s.replace(",", "."));
+      }
+      return tot;
+    });
+    if (cols.filter(v => v !== null).length >= 2) return cols;
+  }
+  return null;
+}
+
+// Assegna i mesi alle colonne (ultima = mese di periodo_fine) e accetta lo storico solo se i mesi del periodo
+// fatturato sommano al consumo della bolletta (±10%): così un grafico letto male non entra mai nei dati.
+function storicoDaColonne(cols, periodoInizio, periodoFine, consumo) {
+  if (!cols || !periodoFine || !consumo) return null;
+  const [fy, fm] = periodoFine.split("-").map(Number);
+  if (!fy || !fm) return null;
+  const out = cols.map((v, i) => {
+    const back = cols.length - 1 - i;
+    const d = new Date(Date.UTC(fy, fm - 1 - back, 1));
+    return { mese: d.toISOString().slice(0, 7), consumo: v };
+  }).filter(r => r.consumo !== null);
+  const ini = (periodoInizio || periodoFine).slice(0, 7), fin = periodoFine.slice(0, 7);
+  const nelPeriodo = out.filter(r => r.mese >= ini && r.mese <= fin).reduce((a, r) => a + r.consumo, 0);
+  if (!nelPeriodo || Math.abs(nelPeriodo - consumo) > Math.max(3, consumo * 0.1)) return null;
+  return out;
+}
+
+// Date italiane "06.11.2026" / "06/11/2026" / "6-11-26" -> "2026-11-06"
+function dataIso(s) {
+  const m = String(s ?? "").match(/(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})/);
+  if (!m) return null;
+  const y = m[3].length === 2 ? "20" + m[3] : m[3];
+  const mm = +m[2], dd = +m[1];
+  if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return null;
+  return `${y}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+}
+
+// Campi che si trovano in modo affidabile con le regex su TUTTO il PDF (anche a pagina 4, es. Hera):
+// servono come rete di sicurezza se l'AI non li restituisce.
+function extractCampiBase(raw) {
+  const out = {};
+  const pod = raw.match(/\bIT\d{3}E\d{8}\b/);
+  const pdr = raw.match(/\bPDR\b[^\d]{0,40}(\d{14})\b/i) || raw.match(/punto\s+di\s+riconsegna[^\d]{0,40}(\d{14})\b/i);
+  if (pod) out.pod_pdr = pod[0];
+  else if (pdr) out.pod_pdr = pdr[1];
+  const em = raw.match(/data\s+(?:di\s+)?emissione[^\d]{0,30}(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})/i);
+  if (em) out.data_emissione = dataIso(em[1]);
+  const per = raw.match(/periodo[^\d]{0,60}?(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})\s*(?:al|-|–)\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})/i);
+  if (per) { out.periodo_inizio = dataIso(per[1]); out.periodo_fine = dataIso(per[2]); }
+  return out;
+}
+
 async function extractPdfText(file) {
   const arrayBuffer = await new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -48,33 +127,48 @@ async function extractPdfText(file) {
   const typedarray = new Uint8Array(arrayBuffer);
   const pdf = await pdfjsLib.getDocument({ data: typedarray }).promise;
   let text = "";
+  const pagesItems = [];
+  const pagesText = [];
   
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
     const content = await page.getTextContent();
     if (content && content.items) {
-      text += content.items.map(item => item.str || "").join(" ") + "\n";
+      const t = content.items.map(item => item.str || "").join(" ") + "\n";
+      text += t;
+      pagesText.push(t);
+      pagesItems.push(content.items
+        .filter(it => it.str && it.str.trim() && it.transform)
+        .map(it => ({ s: it.str.trim(), x: it.transform[4], y: it.transform[5] })));
     }
   }
   
   const raw = text.trim();
   const prezzoOverride = extractPrezzoFromText(raw);
+  let storicoColonne = null;
+  try { storicoColonne = extractStoricoGrafico(pagesItems); } catch { storicoColonne = null; }
 
+  const campiBase = extractCampiBase(raw);
+
+  // Testo per l'AI: si tolgono puntini di riempimento e spazi doppi (es. Hera ne ha migliaia), poi si
+  // mandano le prime 5 pagine intere (alcuni fornitori mettono PDR, date e scontrino a pagina 3-4)
+  // più la sezione dello storico se sta più avanti. Il server accetta fino a 16.000 caratteri.
+  const pulisci = (t) => t.replace(/[._·…]{4,}/g, " ").replace(/\s+/g, " ").trim();
+  const LIMITE = 15000;
+  const tutto = pulisci(raw);
   let testoLLM;
-  if (raw.length <= 10000) {
-    testoLLM = raw;
+  if (tutto.length <= LIMITE) {
+    testoLLM = tutto;
   } else {
-    const INIZIO = raw.slice(0, 3500);
-    const FINE   = raw.slice(-3000);
-    const idxStorico = raw.toLowerCase().search(/storico|informazioni storiche|andamento consumi|consumo mensile|mesi precedenti/);
-    const STORICO = idxStorico >= 0 ? raw.slice(Math.max(0, idxStorico - 200), Math.min(raw.length, idxStorico + 3000)) : "";
-    const parts = [INIZIO];
-    if (STORICO && !INIZIO.includes(STORICO.slice(0, 60))) parts.push("\n[...]\n" + STORICO);
-    if (!INIZIO.includes(FINE.slice(0, 60)) && !STORICO.includes(FINE.slice(0, 60))) parts.push("\n[...]\n" + FINE);
-    testoLLM = parts.join("").slice(0, 10000);
+    const prime = pulisci(pagesText.slice(0, 5).join("\n")).slice(0, 12000);
+    const idxStorico = tutto.toLowerCase().search(/storico|informazioni storiche|andamento consumi|consumo mensile|mesi precedenti/);
+    const storico = idxStorico >= 0 ? tutto.slice(Math.max(0, idxStorico - 150), idxStorico + 2500) : "";
+    testoLLM = (storico && !prime.includes(storico.slice(0, 80)))
+      ? (prime + "\n[...]\n" + storico).slice(0, LIMITE)
+      : prime;
   }
 
-  return { testoLLM, prezzoOverride };
+  return { testoLLM, prezzoOverride, storicoColonne, campiBase };
 }
 
 // Compressione potenziata per evitare timeout con file multipli
@@ -133,9 +227,13 @@ export default function UploadScreen({ user, onBollettaSaved }) {
       const firstFile = files[0];
       const isPdf = firstFile.type === "application/pdf" || firstFile.name?.endsWith(".pdf");
       let payload;
+      let storicoColonne = null;
+      let campiBase = {};
 
       if (isPdf) {
-        const { testoLLM, prezzoOverride } = await extractPdfText(firstFile);
+        const { testoLLM, prezzoOverride, storicoColonne: sc, campiBase: cb } = await extractPdfText(firstFile);
+        storicoColonne = sc;
+        campiBase = cb || {};
         if (!testoLLM || testoLLM.length < 50) throw new Error("PDF senza testo selezionabile.");
         payload = { type: "text", text: testoLLM, ...(prezzoOverride !== null && { prezzo_override: prezzoOverride }) };
       } else {
@@ -158,7 +256,20 @@ export default function UploadScreen({ user, onBollettaSaved }) {
       
       if (!res.ok) throw new Error(json.detail ?? json.error ?? `HTTP ${res.status}`);
 
-      setDatiEstrat(json.data);
+      const dati = json.data;
+      // Rete di sicurezza: campi trovati con le regex sull'intero PDF ma non restituiti (o malformati) dall'AI
+      for (const k of ["pod_pdr", "data_emissione", "periodo_inizio", "periodo_fine"]) {
+        const v = dati?.[k];
+        const vuoto = v === null || v === undefined || v === "" || v === "null";
+        if (campiBase[k] && (vuoto || (k === "pod_pdr" && !/^(IT\d{3}E\d{8}|\d{14})$/.test(String(v).replace(/\s/g, ""))))) dati[k] = campiBase[k];
+      }
+      // Storico non letto dall'AI ma presente come grafico nel PDF: usa quello ricostruito (se coerente)
+      if (storicoColonne && !(Array.isArray(dati?.storico_mensile) && dati.storico_mensile.length)) {
+        const num = (v) => typeof v === "number" ? v : parseFloat(String(v ?? "").replace(",", "."));
+        const ric = storicoDaColonne(storicoColonne, dati.periodo_inizio, dati.periodo_fine, num(dati.consumo_fatturato));
+        if (ric) dati.storico_mensile = ric;
+      }
+      setDatiEstrat(dati);
       setFase("review");
     } catch (err) {
       setErrore(err.message);
@@ -174,13 +285,13 @@ export default function UploadScreen({ user, onBollettaSaved }) {
       const mesi = { gennaio:1, febbraio:2, marzo:3, aprile:4, maggio:5, giugno:6,
                      luglio:7, agosto:8, settembre:9, ottobre:10, novembre:11, dicembre:12 };
       const normalizzaData = (s) => {
-        if (!s || /^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+        if (!s || /^\d{4}-\d{2}-\d{2}$/.test(s)) return s || null;
         const m = s.match(/(\d{1,2})\s+(\w+)\s+(\d{4})/i);
         if (m) {
           const mese = mesi[m[2].toLowerCase()];
           if (mese) return `${m[3]}-${String(mese).padStart(2,"0")}-${String(m[1]).padStart(2,"0")}`;
         }
-        return null;
+        return dataIso(s); // 06.11.2026, 06/11/2026, 6-11-26
       };
       const normalizzaNumero = (v) => {
         if (v === null || v === undefined) return null;
@@ -199,6 +310,10 @@ export default function UploadScreen({ user, onBollettaSaved }) {
         totale_pagare:         normalizzaNumero(datiEstrat.totale_pagare),
         prezzo_materia_prima:  normalizzaNumero(datiEstrat.prezzo_materia_prima),
       };
+      // data_emissione è obbligatoria nel database: se manca si usa la fine del periodo (o oggi)
+      if (!d.data_emissione) d.data_emissione = d.periodo_fine ?? new Date().toISOString().slice(0, 10);
+      if (!d.periodo_inizio || !d.periodo_fine) throw new Error("Non riesco a leggere il periodo di fatturazione di questa bolletta. Riprova o carica un'altra bolletta.");
+      if (d.consumo_fatturato === null || d.totale_pagare === null) throw new Error("Non riesco a leggere consumo o totale di questa bolletta. Riprova o carica un'altra bolletta.");
       const podPdr = d.pod_pdr;
 
       const { data: esistente, error: errQ } = await supabase

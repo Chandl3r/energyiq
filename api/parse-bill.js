@@ -33,9 +33,11 @@ Regole OBBLIGATORIE:
 2. pod_pdr: per luce il codice POD inizia con "IT", per gas il PDR è numerico. Se non lo trovi restituisci null.
 3. consumo_fatturato: il consumo del PERIODO di questa bolletta.
 4. consumo_annuo: il consumo annuale dalla sezione "CONSUMO ANNUO".
-5. prezzo_materia_prima: prendi il prezzo DAL BOX DELL'OFFERTA (es. Corrispettivo per il consumo, Prezzo energia). Estrai solo il numero (es 0.12636).
-6. storico_mensile: estrai TUTTI i mesi. Formato: "mese": YYYY-MM, "consumo": numero effettivo. Se assente, usa [].
-7. Se un campo non è presente usa null.`;
+5. prezzo_materia_prima: il prezzo dell'energia in €/kWh (luce) o €/Smc (gas). Priorità: a) "Prezzo Fisso"/"Prezzo energia"/"Corrispettivo per il consumo" nel BOX DELL'OFFERTA; b) altrimenti il prezzo medio della riga "di cui spesa per la vendita di energia elettrica" (o "di gas naturale") nello "Scontrino dell'energia". NON usare mai sconti, dispacciamento, perdite, oneri di rete o accise da soli. Valori tipici: luce 0.05-0.40 €/kWh, gas 0.20-1.50 €/Smc. Estrai solo il numero (es 0.12636).
+6. storico_mensile: estrai TUTTI i mesi. Formato: "mese": YYYY-MM, "consumo": numero effettivo. Se lo storico è dato come "consumo medio giornaliero" per mese, consumo = media giornaliera × giorni del mese (arrotonda a 1 decimale). Se è diviso per fasce (F1/F2/F3) somma le fasce dello stesso mese. Se assente o non attribuibile ai mesi con certezza, usa [].
+7. Le date possono essere scritte con i punti (06.11.2026): convertile sempre in YYYY-MM-DD. data_emissione è la "Data emissione" della fattura.
+8. totale_pagare: il "Totale da pagare" (o "Totale bolletta" se manca).
+9. Se un campo non è presente usa null.`;
 
 function extractPrezzoRegex(testo) {
   const patterns = [
@@ -43,6 +45,8 @@ function extractPrezzoRegex(testo) {
     /Prezzo\s+Energia\s*(?:Fisso\s*)?(?:\([^)]*\))?\s*=\s*([\d]+[,.][\d]+)\s*[€euro]*\s*\/\s*(?:kWh|Smc)/i,
     // Ignora la formula "+ CDISPD" e prende il valore reale della tariffa
     /Corrispettivo\s+per\s+il\s+consumo(?!\s*\+)(?:[\s\S]{0,80}?)(0[,.][\d]{4,6})/i,
+    // Formato ARERA standard ("Scontrino dell'energia", tutti i fornitori)
+    /spesa\s+per\s+la\s+vendita\s+di\s+(?:energia\s+elettrica|gas(?:\s+naturale)?)\s*\**\s*(?:[\d.]+,\d{2}\s*€\s*)?(\d[,.]\d{3,6})\s*€\s*\/\s*(?:kWh|Smc)/i,
     /=\s*(0[,.][\d]{4,6})\s*[€]\s*\/\s*kWh/,
     /=\s*(0[,.][\d]{4,6})\s*[€]\s*\/\s*Smc/,
   ];
@@ -155,7 +159,7 @@ export default async function handler(req, res) {
     // ── GESTIONE TESTO (PDF) ──
     else if (body.type === "text") {
       if (!body.text || body.text.trim().length < 30) return res.status(400).json({ error: "Testo PDF non leggibile." });
-      testoPerRegex = body.text.slice(0, 6000);
+      testoPerRegex = body.text.slice(0, 16000); // il client manda già le prime 5 pagine ripulite (max ~15.000 caratteri)
       console.log(`[parse-bill] PDF rilevato - Uso Groq.`);
       
       const messages = [{ role: "user", content: `${PROMPT}\n\nTESTO BOLLETTA:\n${testoPerRegex}` }];

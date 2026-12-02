@@ -22,6 +22,9 @@ export default function Auth() {
   const [email,         setEmail]         = useState('');
   const [password,      setPassword]      = useState('');
   const [loadingEmail,  setLoadingEmail]  = useState(false);
+  const [isSignUp,      setIsSignUp]      = useState(false);   // false = accedi, true = crea account
+  const [password2,     setPassword2]     = useState('');
+  const [info,          setInfo]          = useState(null);     // messaggi positivi (es. email di conferma inviata)
 
   const handleSignInGoogle = async () => {
     try {
@@ -47,15 +50,47 @@ export default function Auth() {
     }
   };
 
+  const traduciErrore = (msg = '') => {
+    if (msg === 'Invalid login credentials') return 'Email o password non corretti';
+    if (/email not confirmed/i.test(msg)) return "Email non ancora confermata: apri il link che ti abbiamo inviato e poi accedi.";
+    if (/already registered|already exists/i.test(msg)) return "Esiste già un account con questa email: accedi.";
+    if (/rate limit/i.test(msg)) return 'Troppi tentativi, riprova tra qualche minuto.';
+    if (/password/i.test(msg) && /characters|weak|short/i.test(msg)) return 'Password troppo debole: usa almeno 8 caratteri.';
+    if (/invalid.*email|email.*invalid/i.test(msg)) return 'Indirizzo email non valido.';
+    return msg || 'Errore, riprova.';
+  };
+
   const handleSignInEmail = async (e) => {
     e.preventDefault();
+    setError(null); setInfo(null);
+    if (isSignUp) {
+      if (password.length < 8) { setError('La password deve avere almeno 8 caratteri.'); return; }
+      if (password !== password2) { setError('Le due password non coincidono.'); return; }
+    }
     try {
       setLoadingEmail(true);
-      setError(null);
-      const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
-      if (error) throw error;
+      if (isSignUp) {
+        const { data, error } = await supabase.auth.signUp({
+          email: email.trim(), password,
+          options: { emailRedirectTo: 'https://energyiq-omega.vercel.app' },
+        });
+        if (error) throw error;
+        // Supabase non dà errore se l'email esiste già (anti-enumerazione): identities vuoto = già registrato
+        if (data?.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+          setError('Esiste già un account con questa email: accedi.');
+          setIsSignUp(false);
+        } else if (!data?.session) {
+          // Conferma email attiva: l'utente deve aprire il link ricevuto
+          setInfo(`Ti abbiamo inviato un'email a ${email.trim()}: apri il link di conferma e poi accedi qui.`);
+          setIsSignUp(false); setPassword(''); setPassword2('');
+        }
+        // Se c'è già la sessione (conferma email disattivata) l'app entra da sola
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+        if (error) throw error;
+      }
     } catch (err) {
-      setError(err.message === 'Invalid login credentials' ? 'Email o password non corretti' : (err.message ?? 'Errore durante il login'));
+      setError(traduciErrore(err.message));
     } finally {
       setLoadingEmail(false);
     }
@@ -187,18 +222,28 @@ export default function Auth() {
           {!showEmail ? (
             <button onClick={() => { setShowEmail(true); setError(null); }} disabled={isAnyLoading}
               style={{ background: 'none', border: 'none', color: C.textDim, fontSize: 13, cursor: 'pointer', padding: 8, marginTop: 4 }}>
-              Accedi con email
+              Accedi o registrati con email
             </button>
           ) : (
             <form onSubmit={handleSignInEmail} style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 8 }}>
               <input type="email" autoComplete="username" inputMode="email" autoCapitalize="none" placeholder="Email"
                 value={email} onChange={e => setEmail(e.target.value)} required style={inputStyle} />
-              <input type="password" autoComplete="current-password" placeholder="Password"
+              <input type="password" autoComplete={isSignUp ? 'new-password' : 'current-password'}
+                placeholder={isSignUp ? 'Password (almeno 8 caratteri)' : 'Password'}
                 value={password} onChange={e => setPassword(e.target.value)} required style={inputStyle} />
+              {isSignUp && (
+                <input type="password" autoComplete="new-password" placeholder="Ripeti password"
+                  value={password2} onChange={e => setPassword2(e.target.value)} required style={inputStyle} />
+              )}
               <button type="submit" disabled={isAnyLoading}
                 style={{ width: '100%', padding: '14px 20px', background: C.amber, border: 'none', borderRadius: 14,
                   color: '#000', fontSize: 15, fontWeight: 700, cursor: isAnyLoading ? 'default' : 'pointer', opacity: isAnyLoading && !loadingEmail ? 0.6 : 1 }}>
-                {loadingEmail ? 'Accesso in corso…' : 'Accedi'}
+                {loadingEmail ? (isSignUp ? 'Creazione account…' : 'Accesso in corso…') : (isSignUp ? 'Crea account' : 'Accedi')}
+              </button>
+              <button type="button" disabled={isAnyLoading}
+                onClick={() => { setIsSignUp(v => !v); setError(null); setInfo(null); setPassword2(''); }}
+                style={{ background: 'none', border: 'none', color: C.textDim, fontSize: 13, cursor: 'pointer', padding: 6 }}>
+                {isSignUp ? 'Hai già un account? Accedi' : 'Non hai un account? Registrati'}
               </button>
             </form>
           )}
@@ -208,6 +253,11 @@ export default function Auth() {
         {error && (
           <p style={{ color: '#ef4444', fontSize: 12, marginTop: 16, textAlign: 'center' }}>
             {error}
+          </p>
+        )}
+        {info && (
+          <p style={{ color: '#22c55e', fontSize: 12, marginTop: 16, textAlign: 'center', maxWidth: 320, lineHeight: 1.5 }}>
+            {info}
           </p>
         )}
 
