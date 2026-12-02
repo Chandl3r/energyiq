@@ -55,6 +55,7 @@ export default function Auth() {
     if (/email not confirmed/i.test(msg)) return "Email non ancora confermata: apri il link che ti abbiamo inviato e poi accedi.";
     if (/already registered|already exists/i.test(msg)) return "Esiste già un account con questa email: accedi.";
     if (/rate limit/i.test(msg)) return 'Troppi tentativi, riprova tra qualche minuto.';
+    if (/sending .*email|error sending/i.test(msg)) return "Non riusciamo a inviare l'email in questo momento. Riprova tra qualche minuto.";
     if (/password/i.test(msg) && /characters|weak|short/i.test(msg)) return 'Password troppo debole: usa almeno 8 caratteri.';
     if (/invalid.*email|email.*invalid/i.test(msg)) return 'Indirizzo email non valido.';
     return msg || 'Errore, riprova.';
