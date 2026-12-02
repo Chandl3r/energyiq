@@ -123,6 +123,30 @@ function extractCampiBase(raw) {
   return out;
 }
 
+// Storico come "Consumo medio giornaliero" (es. Hera): N valori (Smc o kWh al giorno) seguiti da N coppie di date
+// "07.11.25 30.11.25 01.12.25 31.12.25 ...". Consumo del mese = media × giorni del periodo. Restituisce [{mese, consumo}].
+function extractStoricoMedioGiornaliero(raw) {
+  const t = raw.replace(/\s+/g, " ");
+  const i = t.search(/consumo\s+medio\s+giornaliero/i);
+  if (i < 0) return null;
+  const blocco = t.slice(i, i + 1500);
+  const date = [...blocco.matchAll(/\b(\d{2})\.(\d{2})\.(\d{2,4})\b/g)].map(m => dataIso(m[0]));
+  const primaData = blocco.search(/\b\d{2}\.\d{2}\.\d{2,4}\b/);
+  if (primaData < 0) return null;
+  const valori = [...blocco.slice(0, primaData).matchAll(/\b(\d{1,3},\d{1,3})\b/g)].map(m => parseFloat(m[1].replace(",", ".")));
+  const n = valori.length;
+  if (n < 2 || date.length < 2 * n) return null;
+  const out = [];
+  for (let k = 0; k < n; k++) {
+    const da = date[2 * k], a = date[2 * k + 1];
+    if (!da || !a) return null;
+    const giorni = Math.round((Date.parse(a) - Date.parse(da)) / 86400000) + 1;
+    if (!(giorni > 0 && giorni < 70)) return null;
+    out.push({ mese: a.slice(0, 7), consumo: Math.round(valori[k] * giorni * 10) / 10 });
+  }
+  return out;
+}
+
 async function extractPdfText(file) {
   const arrayBuffer = await new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -156,26 +180,55 @@ async function extractPdfText(file) {
   try { storicoColonne = extractStoricoGrafico(pagesItems); } catch { storicoColonne = null; }
 
   const campiBase = extractCampiBase(raw);
+  let storicoGiornaliero = null;
+  try { storicoGiornaliero = extractStoricoMedioGiornaliero(raw); } catch { storicoGiornaliero = null; }
 
-  // Testo per l'AI: si tolgono puntini di riempimento e spazi doppi (es. Hera ne ha migliaia), poi si
-  // mandano le prime 5 pagine intere (alcuni fornitori mettono PDR, date e scontrino a pagina 3-4)
-  // più la sezione dello storico se sta più avanti. Il server accetta fino a 16.000 caratteri.
+  // Testo per l'AI (02/12/2026). Groq gratuito ha ~7-8k token/minuto per modello: si manda solo ciò che serve.
+  // 1) testo ripulito da puntini di riempimento e spazi doppi (es. Hera ne ha migliaia);
+  // 2) se è corto si manda tutto; altrimenti INVIO MIRATO: inizio bolletta + finestre attorno ai punti chiave,
+  //    trovati in qualunque pagina (vale per ogni fornitore, senza riconoscerlo);
+  // 3) se mancano i punti chiave (formato sconosciuto) si ripiega sulle prime 5 pagine (max 15.000 car.).
   const pulisci = (t) => t.replace(/[._·…]{4,}/g, " ").replace(/\s+/g, " ").trim();
-  const LIMITE = 15000;
   const tutto = pulisci(raw);
+  const ANCORE = [
+    { re: /data\s+(?:di\s+)?emissione|ai\s+fini\s+fiscali\s+del/i, prima: 150, dopo: 900 },
+    { re: /periodo\s+(?:di\s+|oggetto\s+di\s+)?fatturazione|\bPERIODO\s+dal\b/i, prima: 150, dopo: 900 },
+    { re: /\bPOD\b|\bPDR\b|punto\s+di\s+(?:prelievo|riconsegna)/i, prima: 200, dopo: 700 },
+    { re: /totale\s+da\s+pagare/i, prima: 150, dopo: 400 },
+    { re: /scontrino\s+dell.energia|quota\s+per\s+consumi/i, prima: 100, dopo: 1500 },
+    { re: /box\s+dell.offerta|caratteristiche\s+della\s+(?:mia\s+)?offerta|prezzo\s+fisso|corrispettivo\s+per\s+il\s+consumo/i, prima: 100, dopo: 1500 },
+    { re: /consumo\s+annuo/i, prima: 100, dopo: 300 },
+    { re: /scadenza\s+(?:delle\s+)?condizioni/i, prima: 100, dopo: 300 },
+    { re: /informazioni\s+storiche|storico\s+(?:dei\s+)?consumi|andamento\s+(?:dei\s+)?consumi|consumo\s+mensile|mesi\s+precedenti/i, prima: 150, dopo: 2500 },
+  ];
   let testoLLM;
-  if (tutto.length <= LIMITE) {
+  if (tutto.length <= 8000) {
     testoLLM = tutto;
   } else {
-    const prime = pulisci(pagesText.slice(0, 5).join("\n")).slice(0, 12000);
-    const idxStorico = tutto.toLowerCase().search(/storico|informazioni storiche|andamento consumi|consumo mensile|mesi precedenti/);
-    const storico = idxStorico >= 0 ? tutto.slice(Math.max(0, idxStorico - 150), idxStorico + 2500) : "";
-    testoLLM = (storico && !prime.includes(storico.slice(0, 80)))
-      ? (prime + "\n[...]\n" + storico).slice(0, LIMITE)
-      : prime;
+    const finestre = [[0, 2500]];
+    let trovate = 0;
+    for (const a of ANCORE) {
+      const m = tutto.search(a.re);
+      if (m >= 0) { trovate++; finestre.push([Math.max(0, m - a.prima), Math.min(tutto.length, m + a.dopo)]); }
+    }
+    const haCodice = /\bIT\d{3}E\d{8}\b|\b\d{14}\b/.test(tutto);
+    if (trovate >= 5 && haCodice) {
+      finestre.sort((a, b) => a[0] - b[0]);
+      const unite = [];
+      for (const f of finestre) {
+        const u = unite[unite.length - 1];
+        if (u && f[0] <= u[1] + 50) u[1] = Math.max(u[1], f[1]); else unite.push([...f]);
+      }
+      testoLLM = unite.map(([a, b]) => tutto.slice(a, b)).join("\n[...]\n").slice(0, 10000);
+    } else {
+      const prime = pulisci(pagesText.slice(0, 5).join("\n")).slice(0, 12000);
+      const idxStorico = tutto.toLowerCase().search(/storico|informazioni storiche|andamento consumi|consumo mensile|mesi precedenti/);
+      const storico = idxStorico >= 0 ? tutto.slice(Math.max(0, idxStorico - 150), idxStorico + 2500) : "";
+      testoLLM = (storico && !prime.includes(storico.slice(0, 80))) ? (prime + "\n[...]\n" + storico).slice(0, 15000) : prime;
+    }
   }
 
-  return { testoLLM, prezzoOverride, storicoColonne, campiBase };
+  return { testoLLM, prezzoOverride, storicoColonne, campiBase, storicoGiornaliero };
 }
 
 // Compressione potenziata per evitare timeout con file multipli
@@ -236,10 +289,12 @@ export default function UploadScreen({ user, onBollettaSaved }) {
       let payload;
       let storicoColonne = null;
       let campiBase = {};
+      let storicoGiornaliero = null;
 
       if (isPdf) {
-        const { testoLLM, prezzoOverride, storicoColonne: sc, campiBase: cb } = await extractPdfText(firstFile);
+        const { testoLLM, prezzoOverride, storicoColonne: sc, campiBase: cb, storicoGiornaliero: sg } = await extractPdfText(firstFile);
         storicoColonne = sc;
+        storicoGiornaliero = sg;
         campiBase = cb || {};
         if (!testoLLM || testoLLM.length < 50) throw new Error("PDF senza testo selezionabile.");
         payload = { type: "text", text: testoLLM, ...(prezzoOverride !== null && { prezzo_override: prezzoOverride }) };
@@ -278,6 +333,16 @@ export default function UploadScreen({ user, onBollettaSaved }) {
         const ric = storicoDaColonne(storicoColonne, dati.periodo_inizio, dati.periodo_fine, num(dati.consumo_fatturato));
         const lunghezzaAI = Array.isArray(dati?.storico_mensile) ? dati.storico_mensile.length : 0;
         if (ric && ric.length > lunghezzaAI) dati.storico_mensile = ric;
+      }
+      // Storico "consumo medio giornaliero" (Hera): calcolato in modo esatto, più affidabile dell'AI.
+      // Si usa se l'ultimo mese è quello di fine periodo e torna col consumo fatturato (±20%: la media è arrotondata).
+      if (storicoGiornaliero && dati?.periodo_fine) {
+        const num = (v) => typeof v === "number" ? v : parseFloat(String(v ?? "").replace(",", "."));
+        const ultimo = storicoGiornaliero[storicoGiornaliero.length - 1];
+        const cons = num(dati.consumo_fatturato);
+        if (ultimo.mese === String(dati.periodo_fine).slice(0, 7) && cons > 0 && Math.abs(ultimo.consumo - cons) <= Math.max(2, cons * 0.2)) {
+          dati.storico_mensile = storicoGiornaliero;
+        }
       }
       setDatiEstrat(dati);
       setFase("review");

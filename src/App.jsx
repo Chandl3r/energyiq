@@ -1,7 +1,7 @@
 // src/App.jsx
 import React, { useState, useEffect } from 'react'
 import { supabase } from './lib/supabase'
-import Auth from './components/Auth'
+import Auth, { NuovaPassword } from './components/Auth'
 import AppShell from './AppShell'
 import { Capacitor } from '@capacitor/core'
 import { App as CapApp } from '@capacitor/app'
@@ -14,6 +14,7 @@ function MainApp() {
   const [session, setSession] = useState(null)
   const [loading, setLoading] = useState(true)
   const [dati, setDati] = useState(null)
+  const [recupero, setRecupero] = useState(false) // aperto il link di recupero password
   const [debugMsg, setDebugMsg] = useState('Avvio in corso...') // Logger a schermo riattivato
 
   useEffect(() => {
@@ -25,6 +26,7 @@ function MainApp() {
     }).catch(err => setDebugMsg(d => d + '\nErr DB: ' + err.message));
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (_event === 'PASSWORD_RECOVERY') setRecupero(true)
       setSession(session)
       if (!session) setDati(null)
     })
@@ -180,6 +182,7 @@ function MainApp() {
       {SHOW_DEBUG && <div style={{position:'absolute', bottom:10, left:10, color:'lime', fontSize:12, whiteSpace:'pre-wrap'}}>{debugMsg}</div>}
     </div>
   )
+  if (recupero) return <NuovaPassword onDone={() => setRecupero(false)} />
   if (!session) return <Auth />
 
   return (

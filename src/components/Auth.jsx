@@ -60,6 +60,23 @@ export default function Auth() {
     return msg || 'Errore, riprova.';
   };
 
+  // Password dimenticata: Supabase manda un link che apre la web app (energyiq-omega.vercel.app),
+  // dove App.jsx riconosce l'evento PASSWORD_RECOVERY e mostra <NuovaPassword />.
+  const handlePasswordDimenticata = async () => {
+    setError(null); setInfo(null);
+    if (!email.trim()) { setError('Scrivi prima la tua email qui sopra.'); return; }
+    try {
+      setLoadingEmail(true);
+      const { error } = await supabase.auth.resetPasswordForEmail(email.trim(), { redirectTo: 'https://energyiq-omega.vercel.app' });
+      if (error) throw error;
+      setInfo(`Se ${email.trim()} è registrata, riceverai un'email con il link per scegliere una nuova password.`);
+    } catch (err) {
+      setError(traduciErrore(err.message));
+    } finally {
+      setLoadingEmail(false);
+    }
+  };
+
   const handleSignInEmail = async (e) => {
     e.preventDefault();
     setError(null); setInfo(null);
@@ -245,6 +262,12 @@ export default function Auth() {
                 style={{ background: 'none', border: 'none', color: C.textDim, fontSize: 13, cursor: 'pointer', padding: 6 }}>
                 {isSignUp ? 'Hai già un account? Accedi' : 'Non hai un account? Registrati'}
               </button>
+              {!isSignUp && (
+                <button type="button" disabled={isAnyLoading} onClick={handlePasswordDimenticata}
+                  style={{ background: 'none', border: 'none', color: C.textDim, fontSize: 12, cursor: 'pointer', padding: 2 }}>
+                  Password dimenticata?
+                </button>
+              )}
             </form>
           )}
 
@@ -267,5 +290,49 @@ export default function Auth() {
         </p>
       </div>
     </>
+  );
+}
+// Schermata mostrata dopo aver aperto il link "password dimenticata" (evento PASSWORD_RECOVERY)
+export function NuovaPassword({ onDone }) {
+  const [p1, setP1] = useState('');
+  const [p2, setP2] = useState('');
+  const [msg, setMsg] = useState(null);
+  const [err, setErr] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const inputStyle = {
+    width: '100%', boxSizing: 'border-box', padding: '14px 16px', background: C.surface,
+    border: `1px solid ${C.border}`, borderRadius: 14, color: C.text, fontSize: 15, outline: 'none',
+    fontFamily: "'DM Sans', sans-serif",
+  };
+  const salva = async (e) => {
+    e.preventDefault(); setErr(null);
+    if (p1.length < 8) { setErr('La password deve avere almeno 8 caratteri.'); return; }
+    if (p1 !== p2) { setErr('Le due password non coincidono.'); return; }
+    setLoading(true);
+    const { error } = await supabase.auth.updateUser({ password: p1 });
+    setLoading(false);
+    if (error) { setErr(error.message); return; }
+    setMsg("Password aggiornata! Ora puoi accedere all'app con la nuova password.");
+  };
+  return (
+    <div style={{ minHeight: '100vh', background: C.bg, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '0 24px', fontFamily: "'DM Sans', sans-serif" }}>
+      <h1 style={{ color: C.text, fontSize: 24, fontWeight: 800, fontFamily: "'Sora', sans-serif", margin: '0 0 8px' }}>Nuova password</h1>
+      <p style={{ color: C.textDim, fontSize: 14, margin: '0 0 24px', textAlign: 'center' }}>Scegli una nuova password per il tuo account EnergyIQ</p>
+      {msg ? (
+        <>
+          <p style={{ color: '#22c55e', fontSize: 14, textAlign: 'center', maxWidth: 320 }}>{msg}</p>
+          <button onClick={onDone} style={{ marginTop: 16, padding: '14px 24px', background: C.amber, border: 'none', borderRadius: 14, color: '#000', fontWeight: 700, fontSize: 15, cursor: 'pointer' }}>Continua</button>
+        </>
+      ) : (
+        <form onSubmit={salva} style={{ width: '100%', maxWidth: 340, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <input type="password" autoComplete="new-password" placeholder="Nuova password (almeno 8 caratteri)" value={p1} onChange={e => setP1(e.target.value)} required style={inputStyle} />
+          <input type="password" autoComplete="new-password" placeholder="Ripeti la nuova password" value={p2} onChange={e => setP2(e.target.value)} required style={inputStyle} />
+          <button type="submit" disabled={loading} style={{ padding: '14px 20px', background: C.amber, border: 'none', borderRadius: 14, color: '#000', fontSize: 15, fontWeight: 700, cursor: 'pointer' }}>
+            {loading ? 'Salvataggio…' : 'Salva nuova password'}
+          </button>
+          {err && <p style={{ color: '#ef4444', fontSize: 12, textAlign: 'center' }}>{err}</p>}
+        </form>
+      )}
+    </div>
   );
 }
