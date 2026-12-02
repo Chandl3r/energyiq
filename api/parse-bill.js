@@ -60,7 +60,25 @@ function extractPrezzoRegex(testo) {
   return null;
 }
 
-async function callGroq(model, messages, apiKey) {
+const attendi = (ms) => new Promise(r => setTimeout(r, ms));
+
+// Groq gratuito ha un limite di token al minuto per modello (~7-8k): se risponde "try again in Xs"
+// con un'attesa breve, si aspetta e si riprova una volta prima di passare al modello successivo.
+async function callGroq(model, messages, apiKey, tentativo = 0) {
+  try {
+    return await callGroqOnce(model, messages, apiKey);
+  } catch (e) {
+    const m = String(e.message).match(/try again in ([\d.]+)s/i);
+    if (tentativo === 0 && m && parseFloat(m[1]) <= 8) {
+      console.log(`[Groq] ${model} rate limit, riprovo tra ${m[1]}s`);
+      await attendi(Math.ceil(parseFloat(m[1]) * 1000) + 300);
+      return callGroq(model, messages, apiKey, 1);
+    }
+    throw e;
+  }
+}
+
+async function callGroqOnce(model, messages, apiKey) {
   const res = await fetch(GROQ_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` },
@@ -163,7 +181,8 @@ export default async function handler(req, res) {
       console.log(`[parse-bill] PDF rilevato - Uso Groq.`);
       
       const messages = [{ role: "user", content: `${PROMPT}\n\nTESTO BOLLETTA:\n${testoPerRegex}` }];
-      const GROQ_TEXT_MODELS = ["qwen/qwen3.6-27b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"];
+      // (qwen/qwen3.6-27b rimosso il 02/12/2026: non esiste più su Groq)
+      const GROQ_TEXT_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"];
 
       if (groqKey) {
         for (const model of GROQ_TEXT_MODELS) {
@@ -173,6 +192,18 @@ export default async function handler(req, res) {
           } catch (e) {
             console.error(`[parse-bill] Groq ${model} fallito: ${e.message}`);
             errors.push(`Groq (${model}): ${e.message}`);
+          }
+        }
+      }
+      // Riserva gratuita: se Groq è al limite, il testo del PDF va a Gemini (limiti al minuto molto più alti)
+      if (!parsed && geminiKey) {
+        for (const model of ["gemini-flash-latest", "gemini-3.5-flash-lite"]) {
+          try {
+            parsed = parseJson(await callGeminiDirect(`${PROMPT}\n\nTESTO BOLLETTA:\n${testoPerRegex}`, [], geminiKey, model));
+            break;
+          } catch (e) {
+            console.error(`[parse-bill] Gemini testo ${model} fallito: ${e.message}`);
+            errors.push(`Gemini testo (${model}): ${e.message}`);
           }
         }
       }

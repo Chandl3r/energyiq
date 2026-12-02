@@ -91,8 +91,14 @@ function storicoDaColonne(cols, periodoInizio, periodoFine, consumo) {
   return out;
 }
 
-// Date italiane "06.11.2026" / "06/11/2026" / "6-11-26" -> "2026-11-06"
+// Date italiane "06.11.2026" / "06/11/2026" / "6-11-26" / "19 Gennaio 2026" -> "2026-11-06"
+const MESI_IT = ["gennaio","febbraio","marzo","aprile","maggio","giugno","luglio","agosto","settembre","ottobre","novembre","dicembre"];
+const DATA_RE = "\\d{1,2}[./-]\\d{1,2}[./-]\\d{2,4}|\\d{1,2}\\s+(?:" + MESI_IT.join("|") + ")\\s+\\d{4}";
 function dataIso(s) {
+  const w = String(s ?? "").match(/(\d{1,2})\s+([a-zà]+)\s+(\d{4})/i);
+  if (w && MESI_IT.includes(w[2].toLowerCase())) {
+    return `${w[3]}-${String(MESI_IT.indexOf(w[2].toLowerCase()) + 1).padStart(2, "0")}-${String(+w[1]).padStart(2, "0")}`;
+  }
   const m = String(s ?? "").match(/(\d{1,2})[./-](\d{1,2})[./-](\d{2,4})/);
   if (!m) return null;
   const y = m[3].length === 2 ? "20" + m[3] : m[3];
@@ -109,9 +115,10 @@ function extractCampiBase(raw) {
   const pdr = raw.match(/\bPDR\b[^\d]{0,40}(\d{14})\b/i) || raw.match(/punto\s+di\s+riconsegna[^\d]{0,40}(\d{14})\b/i);
   if (pod) out.pod_pdr = pod[0];
   else if (pdr) out.pod_pdr = pdr[1];
-  const em = raw.match(/data\s+(?:di\s+)?emissione[^\d]{0,30}(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})/i);
+  const em = raw.match(new RegExp("data\\s+(?:di\\s+)?emissione[^\\d]{0,30}(" + DATA_RE + ")", "i"))
+          || raw.match(new RegExp("ai\\s+fini\\s+fiscali\\s+del\\s+(" + DATA_RE + ")", "i")); // A2A
   if (em) out.data_emissione = dataIso(em[1]);
-  const per = raw.match(/periodo[^\d]{0,60}?(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})\s*(?:al|-|–)\s*(\d{1,2}[./-]\d{1,2}[./-]\d{2,4})/i);
+  const per = raw.match(new RegExp("periodo[^\\d]{0,60}?(" + DATA_RE + ")\\s*(?:al|-|–)\\s*(" + DATA_RE + ")", "i"));
   if (per) { out.periodo_inizio = dataIso(per[1]); out.periodo_fine = dataIso(per[2]); }
   return out;
 }
@@ -264,10 +271,13 @@ export default function UploadScreen({ user, onBollettaSaved }) {
         if (campiBase[k] && (vuoto || (k === "pod_pdr" && !/^(IT\d{3}E\d{8}|\d{14})$/.test(String(v).replace(/\s/g, ""))))) dati[k] = campiBase[k];
       }
       // Storico non letto dall'AI ma presente come grafico nel PDF: usa quello ricostruito (se coerente)
-      if (storicoColonne && !(Array.isArray(dati?.storico_mensile) && dati.storico_mensile.length)) {
+      // Storico ricostruito dal grafico del PDF: si usa se l'AI non ne ha trovato uno o ne ha trovato uno più corto
+      // (es. Plenitude: l'AI vede solo i 2 mesi della bolletta, il grafico ne ha 8). Solo se coerente col consumo.
+      if (storicoColonne) {
         const num = (v) => typeof v === "number" ? v : parseFloat(String(v ?? "").replace(",", "."));
         const ric = storicoDaColonne(storicoColonne, dati.periodo_inizio, dati.periodo_fine, num(dati.consumo_fatturato));
-        if (ric) dati.storico_mensile = ric;
+        const lunghezzaAI = Array.isArray(dati?.storico_mensile) ? dati.storico_mensile.length : 0;
+        if (ric && ric.length > lunghezzaAI) dati.storico_mensile = ric;
       }
       setDatiEstrat(dati);
       setFase("review");
