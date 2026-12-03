@@ -23,3 +23,6 @@ dist-ssr
 *.sln
 *.sw?
 *.keystore
+
+# Chiave del service account Google Play: segreta, mai in git
+google-play-service-account*.json
